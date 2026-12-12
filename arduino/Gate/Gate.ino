@@ -21,10 +21,13 @@
 #include <PubSubClient.h>
 #include <ESP8266WebServer.h>
 #include <ArduinoOTA.h>
+#include <Updater.h>
 
 boolean PublishOK = false;
 const char * ssid = "ssid";
 const char * password = "password";
+const char * otaUsername = "gate-admin";
+const char * otaPassword = "CHANGE_THIS_TO_A_LONG_RANDOM_PASSWORD";
 
 #define ROSSO 14
 #define VERDE 4
@@ -45,6 +48,11 @@ PubSubClient client(espClient);
 
 /*OTA*/
 ESP8266WebServer oserver(80);
+bool otaStarted = false;
+bool updateStarted = false;
+bool updateSucceeded = false;
+bool mqttAttempted = false;
+unsigned long lastMqttAttempt = 0;
 /* Style */
 String style =
 "<style>#file-input,input{width:100%;height:44px;border-radius:4px;margin:10px auto;font-size:15px}"
@@ -54,25 +62,8 @@ String style =
 "form{background:#fff;max-width:258px;margin:75px auto;padding:30px;border-radius:5px;text-align:center}"
 ".btn{background:#3498db;color:#fff;cursor:pointer}</style>";
 
-/* Login page */
-String loginIndex = 
-"<form name=loginForm>"
-"<h1>Serra Login</h1>"
-"<input name=userid placeholder='User ID'> "
-"<input name=pwd placeholder=Password type=Password> "
-"<input type=submit onclick=check(this.form) class=btn value=Login></form>"
-"<script>"
-"function check(form) {"
-"if(form.userid.value=='admin' && form.pwd.value=='admin')"
-"{window.open('/serverIndex')}"
-"else"
-"{alert('Error Password or Username')}"
-"}"
-"</script>" + style;
- 
 /* Server Index Page */
 String serverIndex = 
-"<script src='https://ajax.googleapis.com/ajax/libs/jquery/3.2.1/jquery.min.js'></script>"
 "<form method='POST' action='#' enctype='multipart/form-data' id='upload_form'>"
 "<input type='file' name='update' id='file' onchange='sub(this)' style=display:none>"
 "<label id='file-input' for='file'>   Choose file...</label>"
@@ -81,44 +72,42 @@ String serverIndex =
 "<div id='prg'></div>"
 "<br><div id='prgbar'><div id='bar'></div></div><br></form>"
 "<script>"
-"function sub(obj){"
-"var fileName = obj.value.split('\\\\');"
-"document.getElementById('file-input').innerHTML = '   '+ fileName[fileName.length-1];"
-"};"
-"$('form').submit(function(e){"
-"e.preventDefault();"
-"var form = $('#upload_form')[0];"
-"var data = new FormData(form);"
-"$.ajax({"
-"url: '/update',"
-"type: 'POST',"
-"data: data,"
-"contentType: false,"
-"processData:false,"
-"xhr: function() {"
-"var xhr = new window.XMLHttpRequest();"
-"xhr.upload.addEventListener('progress', function(evt) {"
-"if (evt.lengthComputable) {"
-"var per = evt.loaded / evt.total;"
-"$('#prg').html('progress: ' + Math.round(per*100) + '%');"
-"$('#bar').css('width',Math.round(per*100) + '%');"
-"}"
-"}, false);"
-"return xhr;"
-"},"
-"success:function(d, s) {"
-"console.log('success!') "
-"},"
-"error: function (a, b, c) {"
+"var fileInput = document.getElementById('file');"
+"var progress = document.getElementById('prg');"
+"var bar = document.getElementById('bar');"
+"fileInput.addEventListener('change', function() {"
+"document.getElementById('file-input').textContent = fileInput.files.length ? fileInput.files[0].name : 'Choose file...';"
+"});"
+"document.getElementById('upload_form').addEventListener('submit', function(event) {"
+"event.preventDefault();"
+"if (!fileInput.files.length) { progress.textContent = 'Select a firmware file'; return; }"
+"var request = new XMLHttpRequest();"
+"request.open('POST', '/update');"
+"request.upload.addEventListener('progress', function(event) {"
+"if (event.lengthComputable) {"
+"var percent = Math.round(event.loaded / event.total * 100);"
+"progress.textContent = 'Progress: ' + percent + '%';"
+"bar.style.width = percent + '%';"
 "}"
 "});"
+"request.addEventListener('load', function() {"
+"progress.textContent = request.status === 200 ? 'Update complete. Restarting...' : 'Update failed';"
+"});"
+"request.addEventListener('error', function() { progress.textContent = 'Connection error'; });"
+"request.send(new FormData(this));"
 "});"
 "</script>" + style;
 /*END OTA*/
 
-
-
-
+bool requireOtaAuthentication()
+{
+  if (oserver.authenticate(otaUsername, otaPassword))
+  {
+    return true;
+  }
+  oserver.requestAuthentication();
+  return false;
+}
 
 void setup() 
 {
@@ -134,57 +123,69 @@ void setup()
   digitalWrite(ROSSO, HIGH);
   
   Serial.begin(115200);
-  WiFi.begin(ssid, password);
   IPAddress ip(192, 168, 1, 7);
   IPAddress gateway(192, 168, 1, 254);
   IPAddress subnet(255, 255, 255, 0);
+  WiFi.mode(WIFI_STA);
   WiFi.config(ip, gateway, subnet);
-  
-  while (WiFi.status() != WL_CONNECTED) 
-  {
-    delay(500);
-    digitalWrite(ROSSO, LOW);
-    delay(500);
-    digitalWrite(ROSSO, HIGH);
-    Serial.println("Connecting..");
-  }
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(ssid, password);
+
   ResetLeds();
   client.setServer(mqtt_server, 1883);
+  client.setSocketTimeout(2);
   
   /*OTA*/
-/*return index page which is stored in serverIndex */
   oserver.on("/", HTTP_GET, []() {
-    oserver.sendHeader("Connection", "close");
-    oserver.send(200, "text/html", loginIndex);
-  });
-  oserver.on("/serverIndex", HTTP_GET, []() {
+    if (!requireOtaAuthentication()) return;
     oserver.sendHeader("Connection", "close");
     oserver.send(200, "text/html", serverIndex);
   });
-  /*handling uploading firmware file */
-  oserver.on("/update", HTTP_POST, []() {
+  oserver.on("/serverIndex", HTTP_GET, []() {
+    if (!requireOtaAuthentication()) return;
     oserver.sendHeader("Connection", "close");
-    oserver.send(200, "text/plain", (Update.hasError()) ? "FAIL" : "OK");
-    ESP.restart();
+    oserver.send(200, "text/html", serverIndex);
+  });
+  oserver.on("/update", HTTP_POST, []() {
+    if (!requireOtaAuthentication()) return;
+    oserver.sendHeader("Connection", "close");
+    if (updateSucceeded && !Update.hasError()) {
+      oserver.send(200, "text/plain", "OK");
+      delay(100);
+      ESP.restart();
+    } else {
+      oserver.send(500, "text/plain", "FAIL");
+    }
   }, []() {
+    if (!oserver.authenticate(otaUsername, otaPassword)) return;
     HTTPUpload& upload = oserver.upload();
     if (upload.status == UPLOAD_FILE_START) {
       Serial.printf("Update: %s\n", upload.filename.c_str());
+      updateSucceeded = false;
+      const size_t maxSketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
+      updateStarted = Update.begin(maxSketchSpace);
+      if (!updateStarted) Update.printError(Serial);
     } else if (upload.status == UPLOAD_FILE_WRITE) {
-      /* flashing firmware to ESP*/
-      if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+      if (!updateStarted || Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+        updateSucceeded = false;
         Update.printError(Serial);
       }
     } else if (upload.status == UPLOAD_FILE_END) {
-      if (Update.end(true)) { //true to set the size to the current progress
+      if (updateStarted && Update.end(true)) {
+        updateSucceeded = true;
         Serial.printf("Update Success: %u\nRebooting...\n", upload.totalSize);
       } else {
+        updateSucceeded = false;
         Update.printError(Serial);
       }
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+      updateSucceeded = false;
     }
   });
   oserver.begin();
 /*END OTA*/
+
+  mqttAttempted = false;
 }
 
 void ResetLeds() 
@@ -198,31 +199,43 @@ int counterVolte = SendLoop-10;
 
 
 void reconnect() {
-  int o = 0;
-  // Loop until we're reconnected
-  while (!client.connected()) 
-  {
-    // Attempt to connect
-    while (WiFi.status() != WL_CONNECTED) 
-    {
-      digitalWrite(ROSSO, HIGH);
-      delay(100);
-      ResetLeds();
-      delay(100);
-    }
-    
-    if (client.connect("GateClient","mqtt_user","password")) 
-    {
-      Serial.println("connected");
-    } 
-    else 
-    {
-      Serial.print("failed, rc=");
-      Serial.print(client.state());
-      Serial.println(" try again in 5 seconds");
-      // Wait 5 seconds before retrying        
-      delay(5000);
-    }
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  const unsigned long now = millis();
+  if (mqttAttempted && now - lastMqttAttempt < 5000) return;
+
+  mqttAttempted = true;
+  lastMqttAttempt = now;
+  if (client.connect("GateClient", "mqtt_user", "password")) {
+    Serial.println("connected");
+  } else {
+    Serial.print("failed, rc=");
+    Serial.print(client.state());
+    Serial.println(" try again in 5 seconds");
+  }
+}
+
+void handleOtaServices()
+{
+  oserver.handleClient();
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  if (!otaStarted) {
+    ArduinoOTA.setHostname("Gate");
+    ArduinoOTA.setPassword(otaPassword);
+    ArduinoOTA.begin();
+    otaStarted = true;
+    Serial.println("ArduinoOTA ready");
+  }
+  ArduinoOTA.handle();
+}
+
+void otaAwareDelay(unsigned long duration)
+{
+  const unsigned long startedAt = millis();
+  while (millis() - startedAt < duration) {
+    handleOtaServices();
+    delay(1);
   }
 }
 
@@ -241,7 +254,8 @@ boolean sendMQTT(unsigned char value)
 
 void loop() 
 {
-  oserver.handleClient();
+  handleOtaServices();
+
   counterVolte++;
   if(counterVolte < SendLoop) 
   {
@@ -256,19 +270,13 @@ void loop()
     } 
     else 
     {
-        while (WiFi.status() != WL_CONNECTED) 
-        {
-          digitalWrite(ROSSO, HIGH);
-          delay(100);
-          ResetLeds();
-          delay(100);
-        }
+      digitalWrite(ROSSO, HIGH);
     }
     
     
-    delay(100);
+    otaAwareDelay(100);
     ResetLeds();
-    delay(100);
+    otaAwareDelay(100);
 
     if ((ValuePrec != digitalRead(INPUT_LAMPADINA)) || ((counterVolte > 10) && (PublishOK == false))) //ogni 2 secondi se la risposta è negativa
     {
@@ -291,61 +299,61 @@ void loop()
         digitalWrite(BLU, HIGH);
         if (digitalRead(INPUT_LAMPADINA)) 
         {
-          delay(500);
+          otaAwareDelay(500);
           PublishOK = sendMQTT(1);
         } 
         else
         {
-          delay(500);
+          otaAwareDelay(500);
           PublishOK = sendMQTT(0);
         }
     
         if (PublishOK == false) 
         {
-          delay(300);
+          otaAwareDelay(300);
           ResetLeds();
-          delay(300);
+          otaAwareDelay(300);
           digitalWrite(BLU, HIGH);
           digitalWrite(ROSSO, HIGH);
-          delay(300);
+          otaAwareDelay(300);
           ResetLeds();
           digitalWrite(ROSSO, HIGH);
-          delay(300);
+          otaAwareDelay(300);
           ResetLeds();
           digitalWrite(BLU, HIGH);
           digitalWrite(ROSSO, HIGH);
-          delay(300);
+          otaAwareDelay(300);
           Serial.println("invalid reponse");
         }
         else
         {
-          delay(500);
+          otaAwareDelay(500);
           if (digitalRead(INPUT_LAMPADINA)) 
           {
-            delay(500);
+            otaAwareDelay(500);
             PublishOK = sendMQTT(1);
           } 
           else
           {
-            delay(500);
+            otaAwareDelay(500);
             PublishOK = sendMQTT(0);
           }
           
           if (PublishOK == false) 
           {
-            delay(300);
+            otaAwareDelay(300);
             ResetLeds();
-            delay(300);
+            otaAwareDelay(300);
             digitalWrite(BLU, HIGH);
             digitalWrite(ROSSO, HIGH);
-            delay(300);
+            otaAwareDelay(300);
             ResetLeds();
             digitalWrite(ROSSO, HIGH);
-            delay(300);
+            otaAwareDelay(300);
             ResetLeds();
             digitalWrite(BLU, HIGH);
             digitalWrite(ROSSO, HIGH);
-            delay(300);
+            otaAwareDelay(300);
             Serial.println("invalid reponse");
           }
         }
