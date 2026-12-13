@@ -4,6 +4,7 @@
 *.elf
 *.eep
 *.bin
+!/arduino/Gate/Gate.ino.bin
 *.map
 *.d
 *.o
