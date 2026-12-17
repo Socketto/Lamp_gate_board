@@ -27,6 +27,9 @@
 
 boolean PublishOK = false;
 
+#define FIRMWARE_BUILD_DATE __DATE__
+#define FIRMWARE_BUILD_TIME __TIME__
+
 struct Configuration {
   uint32_t magic;
   uint32_t version;
@@ -89,6 +92,7 @@ String style =
 
 /* Server Index Page */
 String serverIndex = 
+"<p style='text-align:center'>Firmware compilato il " FIRMWARE_BUILD_DATE " alle " FIRMWARE_BUILD_TIME "</p>"
 "<form method='POST' action='#' enctype='multipart/form-data' id='upload_form'>"
 "<input type='file' name='update' id='file' onchange='sub(this)' style=display:none>"
 "<label id='file-input' for='file'>   Choose file...</label>"
@@ -187,6 +191,9 @@ bool readFormField(const char* name, char* destination, size_t capacity, bool re
 void startConfigurationMode()
 {
   configurationMode = true;
+  digitalWrite(ROSSO, LOW);
+  digitalWrite(VERDE, HIGH);
+  digitalWrite(BLU, HIGH);
   WiFi.disconnect();
   WiFi.mode(WIFI_AP);
   String apName = "Gate-Setup-" + String(ESP.getChipId(), HEX);
@@ -203,13 +210,14 @@ void startConfigurationMode()
 
   configServer.on("/", HTTP_GET, []() {
     configServer.sendHeader("Cache-Control", "no-store");
-    configServer.send(200, "text/html; charset=utf-8", R"HTML(
+    String apPage = R"HTML(
 <!doctype html><html lang="it"><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Configurazione Gate</title><style>
 body{font-family:sans-serif;max-width:32em;margin:2em auto;padding:0 1em}
 label{display:block;margin-top:1em}input{box-sizing:border-box;width:100%;padding:.6em}
 button{margin:1.5em 0;padding:.8em}small{display:block}
 </style></head><body><h1>Configurazione Gate</h1>
+<p>Firmware compilato il %FIRMWARE_BUILD_DATE% alle %FIRMWARE_BUILD_TIME%</p>
 <p>La rete di configurazione e aperta: inserire i dati solo in un luogo sicuro.</p>
 <form method="post" action="/save" autocomplete="off">
 <h2>Wi-Fi</h2>
@@ -227,7 +235,10 @@ button{margin:1.5em 0;padding:.8em}small{display:block}
 <label>Username OTA web<input name="otaUsername" maxlength="64" required></label>
 <label>Password OTA<input name="otaPassword" type="password" maxlength="64" required></label>
 <button type="submit">Salva e riavvia</button></form></body></html>
-)HTML");
+)HTML";
+    apPage.replace("%FIRMWARE_BUILD_DATE%", FIRMWARE_BUILD_DATE);
+    apPage.replace("%FIRMWARE_BUILD_TIME%", FIRMWARE_BUILD_TIME);
+    configServer.send(200, "text/html; charset=utf-8", apPage);
   });
   configServer.on("/save", HTTP_POST, []() {
     Configuration next = {};
@@ -290,6 +301,7 @@ void setup()
   Serial.begin(115200);
   ResetLeds();
   WiFi.persistent(false);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
   EEPROM.begin(sizeof(Configuration));
   EEPROM.get(0, config);
   if (!validConfiguration(config)) {
@@ -326,7 +338,9 @@ void setup()
     ESP.restart();
     return;
   }
-  client.setSocketTimeout(2);
+  espClient.setNoDelay(true);
+  espClient.setTimeout(1000);
+  client.setSocketTimeout(1);
   
   /*OTA*/
   oserver.on("/", HTTP_GET, []() {
@@ -395,10 +409,13 @@ void reconnect() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   const unsigned long now = millis();
-  if (mqttAttempted && now - lastMqttAttempt < 5000) return;
+  if (mqttAttempted && now - lastMqttAttempt < 30000) return;
 
   mqttAttempted = true;
   lastMqttAttempt = now;
+  espClient.setTimeout(500);
+  client.setSocketTimeout(1);
+  ESP.wdtFeed();
   const char* username = config.mqttUsername[0] ? config.mqttUsername : nullptr;
   const char* password = config.mqttPassword[0] ? config.mqttPassword : nullptr;
   if (client.connect("GateClient", username, password)) {
@@ -407,7 +424,9 @@ void reconnect() {
     Serial.print("failed, rc=");
     Serial.print(client.state());
     Serial.println(" try again in 5 seconds");
+    espClient.stop();
   }
+  ESP.wdtFeed();
 }
 
 void handleOtaServices()
@@ -430,12 +449,19 @@ void otaAwareDelay(unsigned long duration)
   const unsigned long startedAt = millis();
   while (millis() - startedAt < duration) {
     handleOtaServices();
+    ESP.wdtFeed();
+    yield();
     delay(1);
   }
 }
 
 boolean sendMQTT(unsigned char value)
 {
+  if (WiFi.status() != WL_CONNECTED || !client.connected()) {
+    return false;
+  }
+
+  ESP.wdtFeed();
   boolean pub;
   String tempString;
   char buffertempString[100];
@@ -443,7 +469,14 @@ boolean sendMQTT(unsigned char value)
   tempString += "\"Signal\" : \"" + String(WiFi.RSSI())+"\"";
   tempString += "}";
   tempString.toCharArray(buffertempString,100);
+  Serial.println("Invio pacchetto MQTT.");
   pub = client.publish("Cancello", buffertempString);
+  if (!pub) {
+    Serial.println("Errore invio pacchetto MQTT.");
+    espClient.stop();
+  }
+  yield();
+  ESP.wdtFeed();
   return pub;  
 }
 
