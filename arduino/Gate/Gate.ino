@@ -472,8 +472,7 @@ void setup()
     oserver.sendHeader("Cache-Control", "no-store");
     oserver.send(200, "application/json; charset=utf-8", status);
   });
-  const char* requestHeaders[] = {"X-Requested-With"};
-  oserver.collectHeaders(requestHeaders, 1);
+  oserver.collectHeaders("X-Requested-With");
   oserver.on("/publish", HTTP_POST, []() {
     if (!requireOtaAuthentication()) return;
     if (oserver.header("X-Requested-With") != "GateDashboard") {
