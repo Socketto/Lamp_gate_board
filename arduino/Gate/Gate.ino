@@ -67,6 +67,9 @@ bool configApTimeoutElapsed = false;
 #define SendLoop 9000
 
 int ValuePrec;
+bool statusPending = true;
+bool previousWifiConnected = false;
+bool previousMqttConnected = false;
 
 WiFiClient espClient;
 PubSubClient client(espClient);
@@ -81,6 +84,8 @@ bool updateStarted = false;
 bool updateSucceeded = false;
 bool mqttAttempted = false;
 unsigned long lastMqttAttempt = 0;
+unsigned long lastSuccessfulPublishAt = 0;
+bool hasSuccessfulPublish = false;
 /* Style */
 String style =
 "<style>#file-input,input{width:100%;height:44px;border-radius:4px;margin:10px auto;font-size:15px}"
@@ -93,6 +98,20 @@ String style =
 /* Server Index Page */
 String serverIndex = 
 "<p style='text-align:center'>Firmware compilato il " FIRMWARE_BUILD_DATE " alle " FIRMWARE_BUILD_TIME "</p>"
+"<section style='background:#fff;max-width:600px;margin:20px auto;padding:20px;border-radius:5px'>"
+"<h2>Stato del cancello</h2>"
+"<p>Stato sensore: <strong id='gate-status'>--</strong></p>"
+"<p>Wi-Fi: <strong id='wifi-status'>--</strong> | Segnale: <strong id='wifi-signal'>--</strong></p>"
+"<p>Rete: <strong id='wifi-ssid'>--</strong> | IP: <strong id='ip-address'>--</strong></p>"
+"<p>Gateway: <strong id='gateway'>--</strong> | Subnet: <strong id='subnet'>--</strong></p>"
+"<p>MAC: <strong id='mac-address'>--</strong></p>"
+"<p>MQTT: <strong id='mqtt-status'>--</strong> | Broker: <strong id='mqtt-server'>--</strong></p>"
+"<p>Ultimo invio: <strong id='last-publish'>--</strong> | Invio in attesa: <strong id='pending-status'>--</strong></p>"
+"<p>Uptime: <strong id='uptime'>--</strong> | Heap libero: <strong id='free-heap'>--</strong> byte</p>"
+"<p>Chip ID: <strong id='chip-id'>--</strong></p>"
+"<button class='btn' id='publish-button' type='button'>Invia stato MQTT ora</button> "
+"<button class='btn' id='reboot-button' type='button'>Riavvia scheda</button>"
+"<p id='dashboard-message' role='status'></p></section>"
 "<form method='POST' action='#' enctype='multipart/form-data' id='upload_form'>"
 "<input type='file' name='update' id='file' onchange='sub(this)' style=display:none>"
 "<label id='file-input' for='file'>   Choose file...</label>"
@@ -124,6 +143,41 @@ String serverIndex =
 "});"
 "request.addEventListener('error', function() { progress.textContent = 'Connection error'; });"
 "request.send(new FormData(this));"
+"});"
+"function setText(id, value) { document.getElementById(id).textContent = value; }"
+"function refreshStatus() {"
+"fetch('/api/status', {cache:'no-store'}).then(function(response) {"
+"if (!response.ok) throw new Error('HTTP ' + response.status); return response.json();"
+"}).then(function(data) {"
+"setText('gate-status', data.gateStatus);"
+"setText('wifi-status', data.wifiConnected ? 'Connesso' : 'Disconnesso');"
+"setText('wifi-signal', data.wifiConnected ? data.wifiRssi + ' dBm (' + data.wifiPercent + '%)' : 'non disponibile');"
+"setText('wifi-ssid', data.wifiSsid || 'non disponibile');"
+"setText('ip-address', data.ip); setText('gateway', data.gateway); setText('subnet', data.subnet);"
+"setText('mac-address', data.mac);"
+"setText('mqtt-status', data.mqttConnected ? 'Connesso' : 'Disconnesso (stato ' + data.mqttState + ')');"
+"setText('mqtt-server', data.mqttServer);"
+"setText('last-publish', data.lastPublishSeconds === null ? 'mai' : data.lastPublishSeconds + ' s fa');"
+"setText('pending-status', data.statusPending ? 'sì' : 'no');"
+"setText('uptime', Math.floor(data.uptimeSeconds / 3600) + ' h ' + Math.floor(data.uptimeSeconds % 3600 / 60) + ' min');"
+"setText('free-heap', data.freeHeap);"
+"setText('chip-id', data.chipId + ' | Firmware ' + data.firmwareDate + ' ' + data.firmwareTime);"
+"setText('dashboard-message', 'Aggiornato ' + new Date().toLocaleTimeString());"
+"}).catch(function(error) { setText('dashboard-message', 'Errore lettura stato: ' + error.message); });"
+"}"
+"refreshStatus(); setInterval(refreshStatus, 5000);"
+"document.getElementById('publish-button').addEventListener('click', function() {"
+"setText('dashboard-message', 'Richiesta di invio MQTT in corso...');"
+"fetch('/publish', {method:'POST', headers:{'X-Requested-With':'GateDashboard'}})"
+".then(function(response) { if (!response.ok) throw new Error('HTTP ' + response.status); setText('dashboard-message', 'Stato MQTT accodato.'); })"
+".catch(function(error) { setText('dashboard-message', 'Errore richiesta invio: ' + error.message); });"
+"});"
+"document.getElementById('reboot-button').addEventListener('click', function() {"
+"if (!confirm('Riavviare il dispositivo?')) return;"
+"setText('dashboard-message', 'Riavvio in corso...');"
+"fetch('/reboot', {method:'POST', headers:{'X-Requested-With':'GateDashboard'}})"
+".then(function(response) { if (!response.ok) throw new Error('HTTP ' + response.status); setText('dashboard-message', 'Riavvio in corso...'); })"
+".catch(function(error) { setText('dashboard-message', 'Errore riavvio: ' + error.message); });"
 "});"
 "</script>" + style;
 /*END OTA*/
@@ -285,6 +339,36 @@ bool requireOtaAuthentication()
   return false;
 }
 
+String jsonString(const String& value)
+{
+  String escaped = "\"";
+  for (size_t i = 0; i < value.length(); ++i) {
+    const uint8_t c = static_cast<uint8_t>(value[i]);
+    if (c == '"' || c == '\\') {
+      escaped += '\\';
+      escaped += static_cast<char>(c);
+    } else if (c == '\b') {
+      escaped += "\\b";
+    } else if (c == '\f') {
+      escaped += "\\f";
+    } else if (c == '\n') {
+      escaped += "\\n";
+    } else if (c == '\r') {
+      escaped += "\\r";
+    } else if (c == '\t') {
+      escaped += "\\t";
+    } else if (c < 0x20) {
+      char control[7];
+      snprintf(control, sizeof(control), "\\u%04x", c);
+      escaped += control;
+    } else {
+      escaped += static_cast<char>(c);
+    }
+  }
+  escaped += '"';
+  return escaped;
+}
+
 void setup() 
 {
     
@@ -353,6 +437,63 @@ void setup()
     oserver.sendHeader("Connection", "close");
     oserver.send(200, "text/html", serverIndex);
   });
+  oserver.on("/api/status", HTTP_GET, []() {
+    if (!requireOtaAuthentication()) return;
+    const bool wifiConnected = WiFi.status() == WL_CONNECTED;
+    const int rssi = wifiConnected ? WiFi.RSSI() : 0;
+    const int wifiPercent = wifiConnected
+      ? constrain(2 * (rssi + 100), 0, 100)
+      : 0;
+    String status = "{";
+    status += "\"gateStatus\":" + String(digitalRead(INPUT_LAMPADINA) ? 1 : 0);
+    status += ",\"wifiConnected\":" + String(wifiConnected ? "true" : "false");
+    status += ",\"wifiRssi\":";
+    status += wifiConnected ? String(rssi) : "null";
+    status += ",\"wifiPercent\":" + String(wifiPercent);
+    status += ",\"wifiSsid\":" + jsonString(wifiConnected ? WiFi.SSID() : String(""));
+    status += ",\"ip\":" + jsonString(WiFi.localIP().toString());
+    status += ",\"gateway\":" + jsonString(WiFi.gatewayIP().toString());
+    status += ",\"subnet\":" + jsonString(WiFi.subnetMask().toString());
+    status += ",\"mac\":" + jsonString(WiFi.macAddress());
+    status += ",\"mqttConnected\":" + String(client.connected() ? "true" : "false");
+    status += ",\"mqttState\":" + String(client.state());
+    status += ",\"mqttServer\":" + jsonString(String(config.mqttServer));
+    status += ",\"lastPublishSeconds\":";
+    status += hasSuccessfulPublish
+      ? String((millis() - lastSuccessfulPublishAt) / 1000)
+      : "null";
+    status += ",\"statusPending\":" + String(statusPending ? "true" : "false");
+    status += ",\"uptimeSeconds\":" + String(millis() / 1000);
+    status += ",\"freeHeap\":" + String(ESP.getFreeHeap());
+    status += ",\"chipId\":" + jsonString(String(ESP.getChipId(), HEX));
+    status += ",\"firmwareDate\":" + jsonString(FIRMWARE_BUILD_DATE);
+    status += ",\"firmwareTime\":" + jsonString(FIRMWARE_BUILD_TIME);
+    status += "}";
+    oserver.sendHeader("Cache-Control", "no-store");
+    oserver.send(200, "application/json; charset=utf-8", status);
+  });
+  const char* requestHeaders[] = {"X-Requested-With"};
+  oserver.collectHeaders(requestHeaders, 1);
+  oserver.on("/publish", HTTP_POST, []() {
+    if (!requireOtaAuthentication()) return;
+    if (oserver.header("X-Requested-With") != "GateDashboard") {
+      oserver.send(403, "text/plain; charset=utf-8", "Richiesta non valida.");
+      return;
+    }
+    statusPending = true;
+    oserver.send(202, "text/plain; charset=utf-8", "Invio dello stato accodato.");
+  });
+  oserver.on("/reboot", HTTP_POST, []() {
+    if (!requireOtaAuthentication()) return;
+    if (oserver.header("X-Requested-With") != "GateDashboard") {
+      oserver.send(403, "text/plain; charset=utf-8", "Richiesta non valida.");
+      return;
+    }
+    oserver.sendHeader("Connection", "close");
+    oserver.send(200, "text/plain; charset=utf-8", "Riavvio in corso.");
+    delay(300);
+    ESP.restart();
+  });
   oserver.on("/update", HTTP_POST, []() {
     if (!requireOtaAuthentication()) return;
     oserver.sendHeader("Connection", "close");
@@ -409,7 +550,7 @@ void reconnect() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   const unsigned long now = millis();
-  if (mqttAttempted && now - lastMqttAttempt < 30000) return;
+  if (mqttAttempted && now - lastMqttAttempt < 5000) return;
 
   mqttAttempted = true;
   lastMqttAttempt = now;
@@ -507,6 +648,36 @@ void loop()
   }
   handleOtaServices();
 
+  const bool wifiConnected = WiFi.status() == WL_CONNECTED;
+  if (!wifiConnected) {
+    if (previousWifiConnected || previousMqttConnected) mqttAttempted = false;
+    statusPending = true;
+    previousWifiConnected = false;
+    previousMqttConnected = false;
+  } else {
+    if (!previousWifiConnected) {
+      mqttAttempted = false;
+      statusPending = true;
+    }
+    previousWifiConnected = true;
+    if (!client.connected()) {
+      if (previousMqttConnected) {
+        mqttAttempted = false;
+        statusPending = true;
+      }
+      previousMqttConnected = false;
+    } else {
+      previousMqttConnected = true;
+    }
+  }
+
+  const int currentState = digitalRead(INPUT_LAMPADINA);
+  if (ValuePrec != currentState) {
+    ValuePrec = currentState;
+    statusPending = true;
+  }
+  if (statusPending) counterVolte = SendLoop - 1;
+
   counterVolte++;
   if(counterVolte < SendLoop) 
   {
@@ -518,6 +689,7 @@ void loop()
         reconnect();
       }
       client.loop();
+      if (client.connected()) previousMqttConnected = true;
     } 
     else 
     {
@@ -529,11 +701,6 @@ void loop()
     ResetLeds();
     otaAwareDelay(100);
 
-    if ((ValuePrec != digitalRead(INPUT_LAMPADINA)) || ((counterVolte > 10) && (PublishOK == false))) //ogni 2 secondi se la risposta è negativa
-    {
-      counterVolte = 30000;
-      ValuePrec = digitalRead(INPUT_LAMPADINA);
-    }
   }
   else
   {
@@ -544,6 +711,7 @@ void loop()
         reconnect();
       }
       client.loop();
+      if (client.connected()) previousMqttConnected = true;
       if (client.connected()) 
       {
         ResetLeds();
@@ -561,6 +729,7 @@ void loop()
     
         if (PublishOK == false) 
         {
+          statusPending = true;
           otaAwareDelay(300);
           ResetLeds();
           otaAwareDelay(300);
@@ -592,6 +761,7 @@ void loop()
           
           if (PublishOK == false) 
           {
+            statusPending = true;
             otaAwareDelay(300);
             ResetLeds();
             otaAwareDelay(300);
@@ -606,6 +776,10 @@ void loop()
             digitalWrite(ROSSO, HIGH);
             otaAwareDelay(300);
             Serial.println("invalid reponse");
+          } else {
+            statusPending = false;
+            hasSuccessfulPublish = true;
+            lastSuccessfulPublishAt = millis();
           }
         }
         ResetLeds();
